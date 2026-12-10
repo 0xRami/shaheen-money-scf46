@@ -1,11 +1,11 @@
 # Shaheen Money — Technical Architecture
 
-**Escrow-backed USDC cash-out to Whish and Digibank in Lebanon and Syria, on Stellar**
-SCF #46 · Build Award · Integration Track
+**Direct USDC cash-out to Whish and Digibank in Lebanon and Syria, on Stellar**
+SCF #46 · Build Award · Integration Track · v1.1 (December 2026)
 
 | | |
 |---|---|
-| Stellar building blocks | Trustless Work · Bridge · CCTP · Stellar Disbursement Platform · Soroswap |
+| Stellar building blocks | Bridge · CCTP · Stellar Disbursement Platform · Soroswap |
 | Partners | **OwlPay**: regulated US partner for KYC/KYB, USD ↔ USDC and custody of Whish's settlement wallet · **Whish Money**: licensed payout network in Lebanon (signed LOI) · **Digibank**: Stellar-native cash-out network in Lebanon and Syria |
 | Platforms | iOS and Android (React Native) · Node.js backend on the Stellar SDK · Horizon and Stellar RPC |
 | Standards | SEP-1 · SEP-10 · SEP-24 · SEP-30 · CAP-15 · CAP-33 · Soroban |
@@ -14,9 +14,11 @@ SCF #46 · Build Award · Integration Track
 
 ## 1. Overview
 
-Shaheen Money is a non-custodial Stellar wallet that moves dollars from the US and abroad to recipients in Lebanon and Syria. This build connects five Stellar building blocks to the live wallet:
+Shaheen Money is a non-custodial Stellar wallet that moves dollars from the US and abroad to recipients in Lebanon and Syria. Users hold their own keys and their own USDC. Shaheen is wallet software: it never holds user keys or user funds, including during a cash-out.
 
-- **Trustless Work** escrow protects every cash-out to Whish and Digibank until the payout is confirmed.
+This build connects four Stellar building blocks and two payout partners to the live wallet:
+
+- **Whish and Digibank cash-out:** the recipient pays USDC from their own wallet directly into the payout partner's settlement account, and the partner pays local cash or wallet credit.
 - **Bridge** adds a second US on-ramp alongside OwlPay.
 - **CCTP** brings native USDC in from other chains.
 - **SDP** lets NGOs and employers, starting with Digibank's SDP instance, pay recipients directly into Shaheen.
@@ -34,21 +36,17 @@ flowchart LR
     OP["OwlPay<br/>US · ACH, wire, debit"]
     BR["Bridge<br/>US · ACH, wire"]
     CC["CCTP<br/>USDC from other chains"]
-    SD["SDP<br/>NGO & employer payouts"]
+    SD["SDP<br/>NGO and employer payouts"]
   end
 
-  subgraph WALLET["User wallet"]
+  subgraph WALLET["User wallets"]
     W["Shaheen wallet<br/>user-owned keys · 0 XLM needed"]
     SW["Soroswap Aggregator<br/>any stablecoin → USDC"]
   end
 
-  subgraph PROTECT["Protect"]
-    E["Trustless Work escrow<br/>Soroban · one per cash-out"]
-  end
-
-  subgraph SETTLE["Settle & pay out"]
-    WW["Whish settlement wallet<br/>held by OwlPay"]
-    WH["Whish<br/>cash or wallet credit"]
+  subgraph SETTLE["Settle and pay out"]
+    WW["Whish settlement wallet<br/>owned by Whish · custodied by OwlPay"]
+    WH["Whish<br/>cash or Whish wallet credit"]
     DG["Digibank settlement account<br/>Stellar-native · agent cash-out"]
   end
 
@@ -56,14 +54,13 @@ flowchart LR
   BR --> W
   CC --> W
   SD --> W
-  W <-->|swap| SW
-  W -->|lock USDC| E
-  E -->|release| WW
-  E -->|release| DG
-  O["Shaheen orchestrator"] -->|approve & release / refund| E
-  O -->|payout request| WH
-  WH -->|signed confirmation| O
-  O <-->|request / confirm| DG
+  W <-->|"swap"| SW
+  W -->|"USDC signed by recipient"| WW
+  W -->|"USDC signed by recipient"| DG
+  WW -.->|"OwlPay converts to USD for Whish"| WH
+  O["Shaheen backend"] -->|"payout request"| WH
+  WH -->|"signed confirmation"| O
+  O <-->|"cash-out order and confirmation"| DG
 ```
 
 ### Components
@@ -72,12 +69,12 @@ flowchart LR
 |---|---|
 | **Mobile app** | Holds the user's device key in the iOS Keychain / Android Keystore, signs every user transaction on device, renders SEP-24 flows in an in-app browser. |
 | **API gateway** | Authenticated app API, partner webhooks (Bridge, Whish, Digibank, OwlPay), rate limiting. |
-| **Cash-out orchestrator** | Owns the cash-out state machine: creates escrows, sends Whish and Digibank payout requests, verifies confirmations, approves, releases and refunds. |
+| **Cash-out orchestrator** | Owns the cash-out state machine: sends Whish and Digibank payout requests, builds the recipient's unsigned payment to the partner's settlement account, verifies confirmations and tracks returns. It never signs a user payment. |
 | **Ramp service** | Bridge customers and virtual accounts, OwlPay deposits, CCTP attestation polling and minting. |
 | **Swap service** | Soroswap quotes and transaction building; falls back to Stellar path payments. |
 | **Transaction service** | Builds, simulates and fee-bumps transactions; manages the channel-account pool; submits to Horizon and Stellar RPC. |
-| **Signing service** | Holds Shaheen's escrow role keys, sponsor and fee keys in a key management service; each key signs only its permitted operations. |
-| **Reconciliation and monitoring** | Ingests ledger and contract events, matches them against partner records, raises alerts. |
+| **Signing service** | Holds the server-account and channel-account keys in a key management service. None of these keys is a signer on any user account. |
+| **Reconciliation and monitoring** | Ingests ledger events, matches them against partner records by reference, raises alerts. |
 
 ---
 
@@ -85,100 +82,83 @@ flowchart LR
 
 | Account | Purpose | Control |
 |---|---|---|
-| **User account** | Holds the user's USDC and other assets | Device key signs (weight 1); master key disabled (weight 0); SEP-30 recovery signers restore access |
-| **Sponsor account** | Pays base reserves for user accounts and trustlines (CAP-33) | Key management service; configuration changes need 2-of-3 |
-| **Fee account** | Pays every network fee through fee-bumps (CAP-15) | Key management service; auto-topped up from treasury |
-| **Channel accounts** | Source accounts for Shaheen-initiated Soroban calls (escrow role actions, CCTP mints), so calls run in parallel without sequence conflicts | Pool managed by the transaction service |
-| **Escrow role accounts** | Admin, service provider, approver and release signer for every escrow | One key per role, each in the key management service |
-| **Dispute resolver** | Executes refunds | 2-of-3 multisig account, separate from every other role |
-| **Platform address** | Trustless Work platform role and fee recipient; registered for attribution | Key management service |
+| **User account** | Holds the user's USDC and other assets | Device key signs alone (weight 20, thresholds 20); master key disabled (weight 0). Two SEP-30 recovery signers at weight 10 each restore access only together: one run by Shaheen, one by Anclap (`recovery.anclap.com`) |
+| **Server account** `GC7TCZ5FDBUCE2FT5YRJZXORGNAWNZHKKRT7Z4BD4BOEGVVGMQW7E5WI` | Sponsors base reserves for user accounts and trustlines (CAP-33) and pays every network fee through fee-bumps (CAP-15) | One operational key signs sponsorships and fee-bumps. Before Tranche 1, configuration changes (signers, thresholds) move to 2-of-3 signing (high threshold 2); the operational key is unchanged |
+| **Channel accounts** | Source accounts for Shaheen-initiated Soroban calls (CCTP mints), so calls run in parallel without sequence conflicts | Pool managed by the transaction service |
+| **Whish settlement wallet** | Receives cash-out USDC for Whish | Owned by Whish, custodied by OwlPay. Shaheen holds no key |
+| **Digibank settlement account** | Receives cash-out USDC for Digibank | Owned and signed by Digibank. Shaheen holds no key |
 
-**Signing model.** The backend builds every user transaction, the app signs it on the device, and the transaction service wraps it in a fee-bump before submission. The user's key never leaves the device, and Shaheen can never move user funds.
+**Signing model.** The backend builds every user transaction, the app signs it on the device, and the transaction service wraps it in a fee-bump before submission. The user's key never leaves the device. Shaheen's only key on a user account is its SEP-30 recovery signer, which can act only together with Anclap's, so Shaheen cannot move user funds on its own.
+
+On mainnet today, 1,833 of 1,838 user accounts are sponsored by the server account, 1,835 have the master key disabled, and 1,565 carry both recovery signers.
 
 ---
 
-## 4. Escrow-protected cash-out with Whish and Digibank
+## 4. Cash-out with Whish and Digibank
 
-### 4.1 Escrow configuration
+### 4.1 Design
 
-Each cash-out deploys one Trustless Work single-release escrow.
+A cash-out is one Stellar payment of USDC, signed on device by the recipient, from the recipient's own account to the payout partner's settlement account. The payment memo carries the cash-out reference, which Shaheen, OwlPay, Whish and Digibank all use to match records.
 
-| Field | Value |
-|---|---|
-| `engagementId` | Shaheen cash-out ID |
-| `amount` | Cash-out amount in USDC |
-| `trustline` | USDC on Stellar |
-| `roles.receiver` | Payout partner's settlement account: Whish settlement wallet or Digibank's Stellar account (allowlisted, fixed at deployment) |
-| `roles.serviceProviders` | Shaheen payout key: marks the milestone paid when the partner confirms |
-| `roles.approvers` | Shaheen approval key (`approvalsTarget` = 1) |
-| `roles.releaseSigners` | Shaheen release key |
-| `roles.disputeResolvers` | Shaheen 2-of-3 multisig: executes refunds |
-| `roles.platform` | Shaheen platform address |
-| `roles.admin` | Shaheen admin key, distinct from all other roles |
-| `milestones` | One milestone: "Payout confirmed by partner" |
-| `receiverMemo` | Partner settlement reference |
+- **Destination:** the settlement address comes from an allowlist built into the app and backend, never from user input or a partner message.
+- **Before signing:** the partner accepts the payout request, so the recipient only pays for a payout the partner has agreed to make.
+- **Custody:** USDC moves from the recipient straight to the partner. At no point does Shaheen hold it.
+- **No custom contracts:** cash-out uses classic Stellar payments, fee-bumped by Shaheen.
 
-Escrow logic runs on Trustless Work's deployed Soroban contracts; Shaheen adds no custom contracts. Every write call returns unsigned XDR, which the role holder signs and the transaction service submits in a fee-bump.
-
-### 4.2 Cash-out sequence
+### 4.2 Whish cash-out sequence
 
 ```mermaid
 sequenceDiagram
   autonumber
   participant R as Recipient app
   participant S as Shaheen backend
-  participant T as Trustless Work
-  participant E as Escrow contract
   participant W as Whish
+  participant L as Stellar
+  participant O as OwlPay
 
   R->>S: Request cash-out (amount, Whish ID)
-  S->>T: Deploy single-release escrow
-  T-->>S: Unsigned XDR + contract ID
-  S->>E: Admin signs, fee-bumped deploy
-  S->>T: Build fund-escrow for recipient
-  T-->>R: Unsigned XDR
-  R->>E: Recipient signs on device, USDC locked
-  S->>W: Payout request (reference, amount, contract ID)
-  W->>E: Verifies escrow is funded
-  W->>R: Pays cash at agent or credits Whish wallet
+  S->>W: Payout request (reference, amount, recipient)
+  W-->>S: Accepted
+  S-->>R: Unsigned USDC payment to Whish settlement wallet, memo = reference
+  R->>L: Recipient signs on device, Shaheen fee-bumps
+  L-->>W: USDC lands in Whish settlement wallet (custodied by OwlPay)
+  W->>R: Verifies recipient, pays cash or credits Whish wallet
   W->>S: Signed payout confirmation
-  S->>E: Service provider marks milestone paid
-  S->>E: Approver approves milestone
-  S->>E: Release signer releases
-  E->>W: USDC settles to Whish settlement wallet
+  O->>W: Later, converts USDC to USD and pays Whish's bank account
 ```
 
-Digibank cash-outs follow the same sequence, with Digibank in place of Whish and the release landing in Digibank's Stellar account.
+Digibank cash-outs follow the same sequence through Digibank's Cashout API, with the payment landing in Digibank's Stellar settlement account and no OwlPay step.
 
 ### 4.3 Cash-out states
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Created: escrow deployed
-  Created --> Funded: recipient locks USDC
-  Funded --> PayoutRequested: request sent to partner
-  PayoutRequested --> Confirmed: signed confirmation verified
-  Confirmed --> Approved: milestone approved
-  Approved --> Released: USDC to partner settlement account
-  PayoutRequested --> Disputed: payout window expires
-  Disputed --> Refunded: resolver returns USDC to recipient
-  Released --> [*]
-  Refunded --> [*]
+  [*] --> Requested: recipient requests cash-out
+  Requested --> Accepted: partner accepts request
+  Requested --> Cancelled: partner declines
+  Accepted --> Sent: recipient payment confirmed on ledger
+  Accepted --> Expired: recipient does not sign in time
+  Sent --> Completed: partner confirms payout
+  Sent --> Returned: partner returns USDC to recipient
+  Completed --> [*]
+  Returned --> [*]
+  Cancelled --> [*]
+  Expired --> [*]
 ```
 
-A state advances only after its transaction is confirmed on the ledger.
+A state advances only after its transaction or partner message is verified.
 
-### 4.4 Refunds
+### 4.4 Returns
 
-If the payout partner has not confirmed within the agreed payout window, the orchestrator raises a dispute from the service provider key. The dispute blocks the release path. The dispute resolver multisig then resolves with a single distribution to the recipient's account for the full balance. Shaheen credits the Trustless Work protocol fee back to the recipient, so refunds arrive in full.
+If a partner cannot complete a payout after the USDC has arrived, it returns the full amount to the recipient's account with the same reference in the memo. For Whish, OwlPay executes the return from the settlement wallet. The return is an ordinary Stellar payment, visible on chain and matched by reference. Shaheen's monitoring flags any cash-out that is still in `Sent` without a confirmation or return after the agreed payout window.
 
 ### 4.5 Whish interface
 
 | Message | Contents | Verification |
 |---|---|---|
-| **Payout request** (Shaheen → Whish) | Cash-out reference, amount, recipient Whish ID, escrow contract ID | Whish reads the contract and checks it is funded before paying |
+| **Payout request** (Shaheen → Whish) | Cash-out reference, amount, recipient Whish ID | Whish accepts or declines before the recipient signs |
 | **Payout confirmation** (Whish → Shaheen) | Cash-out reference, status, Whish transaction ID, timestamp | HMAC signature, timestamp window, idempotency on cash-out reference |
-| **Daily settlement report** (Shaheen → Whish) | Released escrows, amounts, release transaction hashes | Matches the Whish settlement wallet balance held at OwlPay |
+| **Daily settlement report** (Shaheen → Whish) | Cash-outs, amounts, Stellar transaction hashes | Matches the Whish settlement wallet's ledger history and OwlPay's records |
 
 Whish verifies recipients under its own licence and converts settlement USDC to USD through OwlPay.
 
@@ -186,9 +166,9 @@ Whish verifies recipients under its own licence and converts settlement USDC to 
 
 | Message | Contents | Verification |
 |---|---|---|
-| **Cash-out order** (Shaheen → Digibank Cashout API) | Cash-out reference, amount, recipient, chosen agent, escrow contract ID | Digibank reads the contract and checks it is funded before paying |
+| **Cash-out order** (Shaheen → Digibank Cashout API) | Cash-out reference, amount, recipient, chosen agent | Digibank accepts or declines before the recipient signs |
 | **Payout confirmation** (Digibank → Shaheen) | Cash-out reference, status, Digibank transaction ID, timestamp | Signature, timestamp window, idempotency on cash-out reference |
-| **Settlement** | Escrow release to Digibank's Stellar settlement account | Verified directly on chain; no off-chain conversion |
+| **Settlement** | Recipient's USDC payment to Digibank's Stellar settlement account | Verified directly on chain; no off-chain conversion |
 
 Recipients pick a Digibank agent in Lebanon or Syria from Digibank's live location and agent directory, and collect cash there.
 
@@ -261,11 +241,10 @@ Stellar path payments remain the fallback route.
 
 | Cost | Paid by | Mechanism |
 |---|---|---|
-| Account and trustline reserves | Shaheen | CAP-33 sponsorship from the sponsor account |
-| Classic transaction fees | Shaheen | CAP-15 fee-bump from the fee account |
-| Soroban resource fees (escrow, swaps) | Shaheen | Simulated with Stellar RPC, then fee-bumped |
+| Account and trustline reserves | Shaheen | CAP-33 sponsorship from the server account |
+| Classic transaction fees, including every cash-out payment | Shaheen | CAP-15 fee-bump from the server account |
+| Soroban resource fees (Soroswap swaps) | Shaheen | Simulated with Stellar RPC, then fee-bumped |
 | CCTP mint | Shaheen | Submitted from a channel account |
-| Trustless Work protocol fee (0.3%) | Included in the cash-out fee | Deducted by the escrow contract |
 
 Users never need to hold XLM.
 
@@ -273,15 +252,15 @@ Users never need to hold XLM.
 
 ## 8. Reconciliation
 
-Every cash-out record carries the cash-out ID, user account, amount, payout partner, escrow contract ID, partner reference, current state and every transaction hash.
+Every cash-out record carries the cash-out ID, user account, amount, payout partner, partner reference, current state and every transaction hash. The cash-out reference is the Stellar memo, so the ledger, OwlPay's records and the partners' payouts share one key.
 
 | Source | Matched on | Frequency |
 |---|---|---|
 | Shaheen ledger | Cash-out ID | Real time |
-| Escrow contract events | Contract ID | Real time |
+| Stellar payments to settlement accounts | Memo and transaction hash | Real time |
 | Whish and Digibank confirmations | Cash-out reference | Real time |
-| Digibank settlement account | Release transaction hash | Real time (on chain) |
-| Whish settlement wallet (OwlPay) | Release transaction hash | Daily |
+| Returns from settlement accounts | Memo and transaction hash | Real time |
+| OwlPay records for the Whish settlement wallet | Transaction hash | Daily |
 | Bridge and OwlPay deposits | Deposit ID and Stellar transaction hash | Real time |
 
 Any mismatch raises an alert and holds the affected cash-out until resolved.
@@ -292,25 +271,29 @@ Any mismatch raises an alert and holds the affected cash-out until resolved.
 
 | Failure | Behaviour |
 |---|---|
-| Payout partner does not confirm in time | Dispute raised; full refund to the recipient |
+| Partner declines the request | Cash-out cancelled before the recipient signs; no funds move |
+| Recipient does not sign in time | Request expires; partner notified |
+| Partner cannot pay after USDC arrives | Partner returns the USDC to the recipient's account with the same memo |
+| No confirmation within the payout window | Alert and escalation to the partner |
 | Duplicate or replayed confirmation | Ignored by idempotency on the cash-out reference |
 | Invalid confirmation signature | Rejected and alerted |
+| Payment to an address outside the allowlist | Blocked before signing |
 | Soroban transaction fails or expires | Rebuilt with fresh simulation and resubmitted; state unchanged until confirmed |
-| Trustless Work API rate limit (50 requests per minute) | Requests queued with backoff |
 | CCTP attestation pending | Polled until available; mint retried safely |
 | Swap price outside slippage | Transaction reverts; new quote offered |
 | Bridge deposit delayed | Shown as pending until Bridge delivers |
-| Fee or sponsor balance low | Alert and automatic top-up |
+| Server-account balance low | Alert and automatic top-up |
 | Lost device | SEP-30 recovery restores access |
 
 ---
 
 ## 10. Security
 
-- Each escrow role has its own key in the key management service and signs only that role's actions.
-- The dispute resolver is a 2-of-3 multisig and holds no other role.
-- The escrow receiver is allowlisted and fixed at deployment; no key can redirect funds.
+- Users sign every payment, including every cash-out, on their own device. Shaheen's only key on a user account is one of two SEP-30 recovery signers (weight 10 against a threshold of 20), so Shaheen cannot move user funds on its own.
+- Cash-out USDC moves from the recipient directly to the payout partner. Shaheen never holds funds in transit.
+- Settlement addresses come from an allowlist and are checked before signing.
 - Whish and Digibank confirmations are signed, time-bounded and processed idempotently.
+- Server-account configuration changes need 2 of 3 keys from Tranche 1. Day-to-day sponsorship and fee-bumps use one operational key with no power over user funds.
 - SDP links are accepted only from allowlisted domains with valid signatures; SEP-24 content is never scraped.
 - CCTP parameters are built server-side and validated before the user signs.
 - A full STRIDE threat model and on-chain monitoring plan are delivered in Tranche 2 using SDF's templates.
@@ -321,9 +304,9 @@ Any mismatch raises an alert and holds the affected cash-out until resolved.
 
 | Alert | Trigger |
 |---|---|
-| Aged escrow | Funded escrow without confirmation near the payout window |
+| Unconfirmed payout | Cash-out in `Sent` without confirmation or return near the payout window |
 | Reconciliation mismatch | Any unmatched record |
-| Balance threshold | Fee, sponsor or channel account below threshold |
+| Balance threshold | Server or channel account below threshold |
 | Failure rate | Transaction or webhook failure rate above baseline |
 | Pending ramp | Bridge or CCTP transfer pending beyond expected time |
 
@@ -333,7 +316,7 @@ Any mismatch raises an alert and holds the affected cash-out until resolved.
 
 | Tranche | Components |
 |---|---|
-| **T1 · MVP on testnet** | Bridge on-ramp · CCTP · Trustless Work escrow · Whish payout integration · Soroban fee sponsorship · mobile flows · reconciliation |
+| **T1 · MVP on testnet** | Bridge on-ramp · CCTP · Whish payout integration · Soroban fee sponsorship · mobile flows · reconciliation |
 | **T2 · Full testnet loop** | SDP-ready wallet · Soroswap routing · Digibank cash-out · mobile flows · failure recovery · threat model and monitoring |
 | **T3 · Mainnet launch** | Mainnet deployment · footprint registration · volume reporting · public release |
 
@@ -345,10 +328,16 @@ All components run on testnet against partner sandboxes before mainnet.
 
 | Registered address | Attributes |
 |---|---|
-| Trustless Work platform address | Every Shaheen escrow |
-| Whish settlement wallet | Every completed Whish cash-out |
-| Digibank settlement account | Every completed Digibank cash-out |
-| Sponsor account | Every sponsored user account and trustline |
-| Fee account | Every fee-bumped transaction |
+| Server account `GC7TCZ…E5WI` | Every sponsored user account and trustline, and every fee-bumped user transaction |
+| Whish settlement wallet | Every Whish cash-out payment and return |
+| Digibank settlement account | Every Digibank cash-out payment and return |
 
-Volume is measured from chain data: USDC released from Shaheen escrows to the Whish and Digibank settlement accounts, plus USDC delivered into Shaheen-sponsored accounts through Bridge, CCTP and SDP.
+**Cash-out volume** (the final-tranche metric) is USDC paid from Shaheen user accounts into the Whish and Digibank settlement accounts, minus returns. Bridge, CCTP and SDP inflows into Shaheen accounts are reported separately as funnel data and do not count toward the metric.
+
+---
+
+## Changes in v1.1
+
+- **Cash-out without escrow.** v1.0 locked each cash-out in a Trustless Work escrow whose roles were all held by Shaheen keys. Recipients now pay the licensed partner directly from their own wallet, so Shaheen never controls funds in transit. Trustless Work is removed from the build.
+- **Accounts match mainnet.** The sponsor and fee roles are one server account today, documented with its address. Moving its configuration changes to 2-of-3 is scheduled before Tranche 1.
+- **One volume definition.** Section 13 and the final-tranche metric now measure the same thing.
